@@ -2,13 +2,13 @@
   "fixture_id": "checkers-opening-v1",
   "game": "checkers",
   "moves": [
-    { "from": [2, 1], "to": [3, 0] },
     { "from": [5, 0], "to": [4, 1] },
-    { "from": [2, 3], "to": [3, 2] }
+    { "from": [2, 1], "to": [3, 0] },
+    { "from": [5, 2], "to": [4, 3] }
   ],
   "expected_digests": [
-    "cb38dffe51681e3b",
-    "078829d14d472696",
-    "7ebbfaab0a65c8dd"
+    "1844fe0ab046478e",
+    "8c4b1f21cb6ef7e4",
+    "0fb5326f55966db6"
   ]
 }

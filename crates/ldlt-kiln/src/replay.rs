@@ -78,7 +78,7 @@ impl Default for CheckersState {
 }
 
 impl CheckersState {
-    /// Create a standard Checkers starting position with Black to move.
+    /// Create a standard Checkers starting position with Red to move.
     pub fn new() -> Self {
         let mut board = [[Cell::Empty; 8]; 8];
         for (r, row) in board.iter_mut().enumerate() {
@@ -94,7 +94,7 @@ impl CheckersState {
         }
         Self {
             board,
-            turn: Turn::Black,
+            turn: Turn::Red,
         }
     }
 
@@ -167,17 +167,35 @@ impl CheckersState {
         Ok(())
     }
 
-    /// Compute a canonical FNV-1a 64-bit digest of the board and turn.
+    /// Compute a canonical FNV-1a 64-bit digest matching `ldlt-brix-desktop`'s `logical_digest`.
     pub fn canonical_digest(&self) -> String {
         let mut hash: u64 = 0xcbf29ce484222325;
         let prime: u64 = 0x100000001b3;
-        for row in &self.board {
-            for &cell in row {
-                hash ^= cell as u64;
-                hash = hash.wrapping_mul(prime);
+        for (r, row) in self.board.iter().enumerate() {
+            for (c, &cell) in row.iter().enumerate() {
+                if (r + c) % 2 == 1 {
+                    let encoded: i8 = match cell {
+                        Cell::Empty => 0,
+                        Cell::Red => 1,
+                        Cell::RedKing => 2,
+                        Cell::Black => -1,
+                        Cell::BlackKing => -2,
+                    };
+                    hash ^= (encoded as u8) as u64;
+                    hash = hash.wrapping_mul(prime);
+                }
             }
         }
-        hash ^= self.turn as u64;
+        let turn_encoded: i8 = match self.turn {
+            Turn::Red => 1,
+            Turn::Black => -1,
+        };
+        hash ^= (turn_encoded as u8) as u64;
+        hash = hash.wrapping_mul(prime);
+        // winner (0 = none) and must_continue_from (0 = none)
+        hash ^= 0u64;
+        hash = hash.wrapping_mul(prime);
+        hash ^= 0u64;
         hash = hash.wrapping_mul(prime);
         format!("{hash:016x}")
     }
