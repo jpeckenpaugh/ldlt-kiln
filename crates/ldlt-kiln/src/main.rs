@@ -2,6 +2,7 @@
 
 use ldlt_kiln::build::execute_build;
 use ldlt_kiln::manifest::Recipe;
+use ldlt_kiln::mission::run_missions;
 use ldlt_kiln::replay::{parse_fixture_json, replay_fixture};
 use ldlt_kiln::run::execute_run;
 use ldlt_kiln::serve::serve;
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         "replay" => cmd_replay(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "mission" => cmd_mission(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -250,6 +252,64 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_mission(args: &[String]) -> ExitCode {
+    let mut mission_path: Option<PathBuf> = None;
+    let mut wasm_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wasm" if i + 1 < args.len() => {
+                wasm_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if !arg.starts_with('-') && mission_path.is_none() => {
+                mission_path = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(path) = mission_path else {
+        eprintln!("error: missing <path> argument for `kiln mission`");
+        return ExitCode::from(2);
+    };
+
+    match run_missions(&path, wasm_path.as_deref()) {
+        Ok(reports) => {
+            let mut total_failed = 0usize;
+            for r in &reports {
+                let status = if r.asserts_failed == 0 {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                println!(
+                    "[{status}] {} ({} steps, {} passed, {} failed)",
+                    r.id, r.steps_executed, r.asserts_passed, r.asserts_failed
+                );
+                for f in &r.failures {
+                    eprintln!("  - {f}");
+                }
+                total_failed += r.asserts_failed;
+            }
+            if total_failed > 0 {
+                ExitCode::from(1)
+            } else {
+                println!("All {} mission(s) passed.", reports.len());
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn print_usage() {
     println!(
         "kiln {} - Lodolite Kiln CLI\n\n\
@@ -258,7 +318,8 @@ fn print_usage() {
          \tkiln run [--recipe <path>] [--host <host>]\n\
          \tkiln replay <fixture.json>\n\
          \tkiln verify [--recipe <path>] [--targets native,wasm] [--fixture <path>]\n\
-         \tkiln serve [--port <port>] [--fixtures <dir>] [--web-dir <dir>] [--wasm <path>]",
+         \tkiln serve [--port <port>] [--fixtures <dir>] [--web-dir <dir>] [--wasm <path>]\n\
+         \tkiln mission <path> [--wasm <path>]",
         env!("CARGO_PKG_VERSION")
     );
 }
