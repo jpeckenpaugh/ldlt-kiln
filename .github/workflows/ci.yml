@@ -56,6 +56,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Build ldlt-brix-web wasm
+        working-directory: ldlt-brix
+        run: cargo build --release --locked -p ldlt-brix-web --target wasm32-unknown-unknown
+
       - name: Integration tests
         working-directory: ldlt-kiln
         run: cargo test --workspace --locked -- --ignored
