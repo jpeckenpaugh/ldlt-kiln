@@ -208,6 +208,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 fn cmd_serve(args: &[String]) -> ExitCode {
     let mut port: u16 = 8080;
     let mut fixtures_dir = PathBuf::from("fixtures");
+    let mut web_dir = PathBuf::from("../ldlt-brix/web");
+    let mut wasm_path =
+        PathBuf::from("../ldlt-brix/target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -225,6 +228,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 fixtures_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--web-dir" if i + 1 < args.len() => {
+                web_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--wasm" if i + 1 < args.len() => {
+                wasm_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
             other => {
                 eprintln!("error: unexpected argument `{other}`");
                 return ExitCode::from(2);
@@ -232,7 +243,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     }
 
-    if let Err(e) = serve(port, &fixtures_dir) {
+    if let Err(e) = serve(port, &fixtures_dir, &web_dir, &wasm_path) {
         eprintln!("error: {e}");
         return ExitCode::from(1);
     }
@@ -247,7 +258,7 @@ fn print_usage() {
          \tkiln run [--recipe <path>] [--host <host>]\n\
          \tkiln replay <fixture.json>\n\
          \tkiln verify [--recipe <path>] [--targets native,wasm] [--fixture <path>]\n\
-         \tkiln serve [--port <port>] [--fixtures <dir>]",
+         \tkiln serve [--port <port>] [--fixtures <dir>] [--web-dir <dir>] [--wasm <path>]",
         env!("CARGO_PKG_VERSION")
     );
 }

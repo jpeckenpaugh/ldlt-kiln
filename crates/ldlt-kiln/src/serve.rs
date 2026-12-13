@@ -21,26 +21,25 @@ pub struct HttpResponse {
     pub status: u16,
     pub status_text: &'static str,
     pub content_type: &'static str,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl HttpResponse {
-    fn ok_html(body: String) -> Self {
+    fn ok_bytes(content_type: &'static str, body: Vec<u8>) -> Self {
         Self {
             status: 200,
             status_text: "OK",
-            content_type: "text/html; charset=utf-8",
+            content_type,
             body,
         }
     }
 
+    fn ok_html(body: String) -> Self {
+        Self::ok_bytes("text/html; charset=utf-8", body.into_bytes())
+    }
+
     fn ok_json(body: String) -> Self {
-        Self {
-            status: 200,
-            status_text: "OK",
-            content_type: "application/json; charset=utf-8",
-            body,
-        }
+        Self::ok_bytes("application/json; charset=utf-8", body.into_bytes())
     }
 
     fn bad_request(msg: &str) -> Self {
@@ -48,7 +47,7 @@ impl HttpResponse {
             status: 400,
             status_text: "Bad Request",
             content_type: "application/json; charset=utf-8",
-            body: format!("{{\"error\":\"{}\"}}", escape_json(msg)),
+            body: format!("{{\"error\":\"{}\"}}", escape_json(msg)).into_bytes(),
         }
     }
 
@@ -57,7 +56,7 @@ impl HttpResponse {
             status: 404,
             status_text: "Not Found",
             content_type: "application/json; charset=utf-8",
-            body: "{\"error\":\"not found\"}".to_string(),
+            body: b"{\"error\":\"not found\"}".to_vec(),
         }
     }
 
@@ -71,13 +70,18 @@ impl HttpResponse {
             self.body.len()
         );
         let mut bytes = header.into_bytes();
-        bytes.extend_from_slice(self.body.as_bytes());
+        bytes.extend_from_slice(&self.body);
         bytes
     }
 }
 
 /// Start the blocking HTTP server on `127.0.0.1:<port>`.
-pub fn serve(port: u16, fixtures_dir: &Path) -> Result<(), String> {
+pub fn serve(
+    port: u16,
+    fixtures_dir: &Path,
+    web_dir: &Path,
+    wasm_path: &Path,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
     println!("kiln serve listening on http://{addr}");
@@ -85,7 +89,7 @@ pub fn serve(port: u16, fixtures_dir: &Path) -> Result<(), String> {
     for stream in listener.incoming() {
         match stream {
             Ok(mut conn) => {
-                if let Err(e) = handle_connection(&mut conn, fixtures_dir) {
+                if let Err(e) = handle_connection(&mut conn, fixtures_dir, web_dir, wasm_path) {
                     eprintln!("connection error: {e}");
                 }
             }
@@ -95,9 +99,14 @@ pub fn serve(port: u16, fixtures_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_connection(stream: &mut TcpStream, fixtures_dir: &Path) -> Result<(), String> {
+fn handle_connection(
+    stream: &mut TcpStream,
+    fixtures_dir: &Path,
+    web_dir: &Path,
+    wasm_path: &Path,
+) -> Result<(), String> {
     let req = read_http_request(stream)?;
-    let resp = handle_request(&req, fixtures_dir);
+    let resp = handle_request(&req, fixtures_dir, web_dir, wasm_path);
     stream
         .write_all(&resp.to_http_bytes())
         .map_err(|e| format!("write error: {e}"))?;
@@ -141,16 +150,53 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     Ok(HttpRequest { method, path, body })
 }
 
-/// Route and handle an HTTP request against `fixtures_dir`.
-pub fn handle_request(req: &HttpRequest, fixtures_dir: &Path) -> HttpResponse {
+/// Route and handle an HTTP request against `fixtures_dir`, `web_dir`, and `wasm_path`.
+pub fn handle_request(
+    req: &HttpRequest,
+    fixtures_dir: &Path,
+    web_dir: &Path,
+    wasm_path: &Path,
+) -> HttpResponse {
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
-        ("GET", "/") => HttpResponse::ok_html(INDEX_HTML.to_string()),
+        ("GET", "/") => {
+            let index_path = web_dir.join("index.html");
+            if let Ok(bytes) = fs::read(&index_path) {
+                HttpResponse::ok_bytes("text/html; charset=utf-8", bytes)
+            } else {
+                HttpResponse::ok_html(INDEX_HTML.to_string())
+            }
+        }
+        ("GET", "/ldlt_brix_web.wasm") => match fs::read(wasm_path) {
+            Ok(bytes) => HttpResponse::ok_bytes("application/wasm", bytes),
+            Err(_) => HttpResponse::not_found(),
+        },
         ("GET", "/api/scenarios") => handle_scenarios(fixtures_dir),
         ("POST", "/api/replay") => handle_replay(&req.body, fixtures_dir),
         ("POST", "/api/verify") => handle_verify(&req.body, fixtures_dir),
+        ("GET", rel) => serve_static_file(web_dir, rel),
         _ => HttpResponse::not_found(),
     }
+}
+
+fn serve_static_file(web_dir: &Path, req_path: &str) -> HttpResponse {
+    let rel = req_path.trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') {
+        return HttpResponse::not_found();
+    }
+    let file_path = web_dir.join(rel);
+    let Ok(bytes) = fs::read(&file_path) else {
+        return HttpResponse::not_found();
+    };
+    let content_type = match file_path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    HttpResponse::ok_bytes(content_type, bytes)
 }
 
 fn handle_scenarios(fixtures_dir: &Path) -> HttpResponse {
@@ -414,9 +460,15 @@ mod tests {
             .join("fixtures")
     }
 
+    fn body_str(resp: &HttpResponse) -> String {
+        String::from_utf8_lossy(&resp.body).to_string()
+    }
+
     #[test]
     fn routes_get_index_and_scenarios() {
         let dir = fixtures_dir();
+        let missing = PathBuf::from("/nonexistent/web");
+        let missing_wasm = PathBuf::from("/nonexistent/ldlt_brix_web.wasm");
         let index_resp = handle_request(
             &HttpRequest {
                 method: "GET".to_string(),
@@ -424,9 +476,11 @@ mod tests {
                 body: String::new(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(index_resp.status, 200);
-        assert!(index_resp.body.contains("Lodolite Kiln"));
+        assert!(body_str(&index_resp).contains("Lodolite Kiln"));
 
         let scenarios_resp = handle_request(
             &HttpRequest {
@@ -435,14 +489,18 @@ mod tests {
                 body: String::new(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(scenarios_resp.status, 200);
-        assert!(scenarios_resp.body.contains("checkers-opening.json"));
+        assert!(body_str(&scenarios_resp).contains("checkers-opening.json"));
     }
 
     #[test]
     fn routes_post_replay_and_perturb_divergence() {
         let dir = fixtures_dir();
+        let missing = PathBuf::from("/nonexistent/web");
+        let missing_wasm = PathBuf::from("/nonexistent/ldlt_brix_web.wasm");
         let ok_resp = handle_request(
             &HttpRequest {
                 method: "POST".to_string(),
@@ -450,9 +508,11 @@ mod tests {
                 body: r#"{"scenario":"checkers-opening.json"}"#.to_string(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(ok_resp.status, 200);
-        assert!(ok_resp.body.contains("\"status\":\"ok\""));
+        assert!(body_str(&ok_resp).contains("\"status\":\"ok\""));
 
         let div_resp = handle_request(
             &HttpRequest {
@@ -461,14 +521,18 @@ mod tests {
                 body: r#"{"scenario":"checkers-opening.json","perturb_step":1}"#.to_string(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(div_resp.status, 200);
-        assert!(div_resp.body.contains("\"status\":\"divergence\""));
+        assert!(body_str(&div_resp).contains("\"status\":\"divergence\""));
     }
 
     #[test]
     fn routes_post_verify_and_404() {
         let dir = fixtures_dir();
+        let missing = PathBuf::from("/nonexistent/web");
+        let missing_wasm = PathBuf::from("/nonexistent/ldlt_brix_web.wasm");
         let verify_resp = handle_request(
             &HttpRequest {
                 method: "POST".to_string(),
@@ -476,9 +540,11 @@ mod tests {
                 body: r#"{"scenario":"checkers-opening.json"}"#.to_string(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(verify_resp.status, 200);
-        assert!(verify_resp.body.contains("\"status\":\"ok\""));
+        assert!(body_str(&verify_resp).contains("\"status\":\"ok\""));
 
         let not_found = handle_request(
             &HttpRequest {
@@ -487,7 +553,63 @@ mod tests {
                 body: String::new(),
             },
             &dir,
+            &missing,
+            &missing_wasm,
         );
         assert_eq!(not_found.status, 404);
+    }
+
+    #[test]
+    fn serves_static_web_and_wasm_with_content_types() {
+        let dir = fixtures_dir();
+        let tmp = std::env::temp_dir().join("ldlt_kiln_serve_test");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(tmp.join("index.html"), b"<html>hello</html>").unwrap();
+        fs::write(tmp.join("host.js"), b"console.log('hi');").unwrap();
+        let wasm_file = tmp.join("app.wasm");
+        fs::write(&wasm_file, b"\0asm\x01\0\0\0").unwrap();
+
+        let idx = handle_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                body: String::new(),
+            },
+            &dir,
+            &tmp,
+            &wasm_file,
+        );
+        assert_eq!(idx.status, 200);
+        assert_eq!(idx.content_type, "text/html; charset=utf-8");
+        assert_eq!(body_str(&idx), "<html>hello</html>");
+
+        let js = handle_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/host.js".to_string(),
+                body: String::new(),
+            },
+            &dir,
+            &tmp,
+            &wasm_file,
+        );
+        assert_eq!(js.status, 200);
+        assert_eq!(js.content_type, "application/javascript; charset=utf-8");
+
+        let wasm = handle_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/ldlt_brix_web.wasm".to_string(),
+                body: String::new(),
+            },
+            &dir,
+            &tmp,
+            &wasm_file,
+        );
+        assert_eq!(wasm.status, 200);
+        assert_eq!(wasm.content_type, "application/wasm");
+        assert_eq!(wasm.body, b"\0asm\x01\0\0\0");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
