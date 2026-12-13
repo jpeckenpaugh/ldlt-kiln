@@ -3,6 +3,7 @@
 use ldlt_kiln::build::execute_build;
 use ldlt_kiln::manifest::Recipe;
 use ldlt_kiln::mission::run_missions;
+use ldlt_kiln::package::{inspect_brix, package_brix};
 use ldlt_kiln::replay::{parse_fixture_json, replay_fixture};
 use ldlt_kiln::run::execute_run;
 use ldlt_kiln::serve::serve;
@@ -32,6 +33,8 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "mission" => cmd_mission(&args[1..]),
+        "package" => cmd_package(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -310,6 +313,107 @@ fn cmd_mission(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_package(args: &[String]) -> ExitCode {
+    let mut recipe_path = PathBuf::from(DEFAULT_RECIPE);
+    let mut wasm_path = PathBuf::from("web/ldlt_brix_web.wasm");
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--recipe" if i + 1 < args.len() => {
+                recipe_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--wasm" if i + 1 < args.len() => {
+                wasm_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let recipe = match Recipe::from_file(&recipe_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let wasm_bytes = match fs::read(&wasm_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed to read wasm `{}`: {e}", wasm_path.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    let license_bytes = fs::read("LICENSE").unwrap_or_else(|_| b"MIT\n".to_vec());
+    let archive = match package_brix(&recipe, &wasm_bytes, &license_bytes) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let out = out_path.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "{}-{}.brix",
+            recipe.appliance_name, recipe.appliance_version
+        ))
+    });
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!(
+                "error: failed to create output directory `{}`: {e}",
+                parent.display()
+            );
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(e) = fs::write(&out, &archive) {
+        eprintln!("error: failed to write `{}`: {e}", out.display());
+        return ExitCode::from(1);
+    }
+
+    println!("Packaged {} ({} bytes)", out.display(), archive.len());
+    ExitCode::SUCCESS
+}
+
+fn cmd_inspect(args: &[String]) -> ExitCode {
+    if args.len() != 1 {
+        eprintln!("error: usage: kiln inspect <archive.brix>");
+        return ExitCode::from(2);
+    }
+    let path = Path::new(&args[0]);
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed to read `{}`: {e}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    match inspect_brix(&bytes) {
+        Ok(report) => {
+            println!("{}", report.to_json_pretty());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn print_usage() {
     println!(
         "kiln {} - Lodolite Kiln CLI\n\n\
@@ -319,7 +423,9 @@ fn print_usage() {
          \tkiln replay <fixture.json>\n\
          \tkiln verify [--recipe <path>] [--targets native,wasm] [--fixture <path>]\n\
          \tkiln serve [--port <port>] [--fixtures <dir>] [--web-dir <dir>] [--wasm <path>]\n\
-         \tkiln mission <path> [--wasm <path>]",
+         \tkiln mission <path> [--wasm <path>]\n\
+         \tkiln package [--recipe <path>] [--wasm <path>] [--out <path>]\n\
+         \tkiln inspect <archive.brix>",
         env!("CARGO_PKG_VERSION")
     );
 }
