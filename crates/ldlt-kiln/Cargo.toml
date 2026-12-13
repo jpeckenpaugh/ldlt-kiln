@@ -1,0 +1,13 @@
+[package]
+name = "ldlt-kiln"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reproducible build, packaging, simulation and verification toolchain for Lodolite Brix appliances."
+readme = "README.md"
+
+[[bin]]
+name = "kiln"
+path = "src/main.rs"
