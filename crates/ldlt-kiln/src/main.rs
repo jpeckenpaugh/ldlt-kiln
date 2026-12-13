@@ -4,6 +4,7 @@ use ldlt_kiln::build::execute_build;
 use ldlt_kiln::manifest::Recipe;
 use ldlt_kiln::replay::{parse_fixture_json, replay_fixture};
 use ldlt_kiln::run::execute_run;
+use ldlt_kiln::serve::serve;
 use ldlt_kiln::verify::verify_fixture;
 use std::env;
 use std::fs;
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -203,6 +205,40 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let mut port: u16 = 8080;
+    let mut fixtures_dir = PathBuf::from("fixtures");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = match args[i + 1].parse::<u16>() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        eprintln!("error: invalid port `{}`", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                };
+                i += 2;
+            }
+            "--fixtures" if i + 1 < args.len() => {
+                fixtures_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Err(e) = serve(port, &fixtures_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
 fn print_usage() {
     println!(
         "kiln {} - Lodolite Kiln CLI\n\n\
@@ -210,7 +246,8 @@ fn print_usage() {
          \tkiln build [--recipe <path>] [--target <triple>]\n\
          \tkiln run [--recipe <path>] [--host <host>]\n\
          \tkiln replay <fixture.json>\n\
-         \tkiln verify [--recipe <path>] [--targets native,wasm] [--fixture <path>]",
+         \tkiln verify [--recipe <path>] [--targets native,wasm] [--fixture <path>]\n\
+         \tkiln serve [--port <port>] [--fixtures <dir>]",
         env!("CARGO_PKG_VERSION")
     );
 }
