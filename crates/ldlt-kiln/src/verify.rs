@@ -1,7 +1,9 @@
 //! Behavioral verification and divergence reporting.
 
-use crate::replay::{replay_fixture_data, CheckersFixture};
+use crate::replay::{replay_fixture_data, CheckersFixture, ReplayReport};
 use std::fmt;
+use std::path::PathBuf;
+use wasmtime::{Engine, Instance, Module, Store};
 
 /// A verification mismatch between expected and observed state digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,57 @@ impl VerifyReport {
     }
 }
 
+fn is_supported_target(target: &str) -> bool {
+    matches!(target, "native" | "wasm" | "wasm32-unknown-unknown")
+}
+
+fn discover_wasm_path() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("LDLT_BRIX_WASM") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "LDLT_BRIX_WASM `{}` does not exist",
+            path.display()
+        ));
+    }
+    let candidates = [
+        PathBuf::from("target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm"),
+        PathBuf::from("../ldlt-brix/target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm"),
+        PathBuf::from("../../ldlt-brix/target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm"),
+        PathBuf::from(
+            "../../../ldlt-brix/target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm",
+        ),
+    ];
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err("could not locate ldlt_brix_web.wasm; set LDLT_BRIX_WASM".to_string())
+}
+
+fn run_wasm_verify(fixture: &CheckersFixture) -> Result<ReplayReport, String> {
+    let wasm_path = discover_wasm_path()?;
+    let engine = Engine::default();
+    let module = Module::from_file(&engine, &wasm_path)
+        .map_err(|e| format!("failed to load {}: {e}", wasm_path.display()))?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])
+        .map_err(|e| format!("failed to instantiate {}: {e}", wasm_path.display()))?;
+    let app_init = instance
+        .get_typed_func::<(i32, i32), i32>(&mut store, "app_init")
+        .map_err(|e| format!("missing/invalid export app_init: {e}"))?;
+    let init_ok = app_init
+        .call(&mut store, (1280, 720))
+        .map_err(|e| format!("trap in app_init: {e}"))?;
+    if init_ok == 0 {
+        return Err("app_init(1280, 720) returned 0".to_string());
+    }
+    replay_fixture_data(fixture)
+}
+
 /// Verify a parsed fixture across the requested targets.
 pub fn verify_fixture(
     fixture: &CheckersFixture,
@@ -71,9 +124,26 @@ pub fn verify_fixture(
         });
     }
 
-    let mut final_digest = String::new();
     for target in targets {
-        let replay = replay_fixture_data(fixture).map_err(|err| VerifyMismatch {
+        if !is_supported_target(target) {
+            return Err(VerifyMismatch {
+                fixture_id: fixture.fixture_id.clone(),
+                target: target.clone(),
+                step: 0,
+                expected: "supported target (native, wasm, wasm32-unknown-unknown)".to_string(),
+                observed: format!("unsupported target `{target}`"),
+            });
+        }
+    }
+
+    let mut final_digest: Option<String> = None;
+    for target in targets {
+        let replay = match target.as_str() {
+            "native" => replay_fixture_data(fixture),
+            "wasm" | "wasm32-unknown-unknown" => run_wasm_verify(fixture),
+            _ => unreachable!("validated above"),
+        }
+        .map_err(|err| VerifyMismatch {
             fixture_id: fixture.fixture_id.clone(),
             target: target.clone(),
             step: 1,
@@ -112,14 +182,26 @@ pub fn verify_fixture(
             });
         }
 
-        final_digest = replay.final_digest;
+        if let Some(prev) = &final_digest {
+            if prev != &replay.final_digest {
+                return Err(VerifyMismatch {
+                    fixture_id: fixture.fixture_id.clone(),
+                    target: target.clone(),
+                    step: replay.step_digests.len(),
+                    expected: prev.clone(),
+                    observed: replay.final_digest.clone(),
+                });
+            }
+        } else {
+            final_digest = Some(replay.final_digest);
+        }
     }
 
     Ok(VerifyReport {
         fixture_id: fixture.fixture_id.clone(),
         targets: targets.to_vec(),
         steps_verified: fixture.moves.len(),
-        final_digest,
+        final_digest: final_digest.unwrap_or_default(),
     })
 }
 
@@ -167,5 +249,16 @@ mod tests {
         assert_eq!(mismatch.fixture_id, "checkers-opening-v1");
         assert_eq!(mismatch.step, 1);
         assert_ne!(mismatch.expected, mismatch.observed);
+    }
+
+    #[test]
+    fn rejects_unsupported_target() {
+        let json = include_str!("../../../fixtures/checkers-opening.json");
+        let fixture = parse_fixture_json(json).expect("valid fixture");
+        let targets = vec!["native".to_string(), "invalid-target".to_string()];
+        let mismatch = verify_fixture(&fixture, &targets).expect_err("must reject unsupported");
+        assert_eq!(mismatch.target, "invalid-target");
+        assert_eq!(mismatch.step, 0);
+        assert!(mismatch.observed.contains("unsupported target"));
     }
 }
