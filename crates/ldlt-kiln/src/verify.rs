@@ -94,9 +94,18 @@ fn run_wasm_verify(fixture: &CheckersFixture) -> Result<ReplayReport, String> {
     let engine = Engine::default();
     let module = Module::from_file(&engine, &wasm_path)
         .map_err(|e| format!("failed to load {}: {e}", wasm_path.display()))?;
-    let mut store = Store::new(&engine, ());
-    let instance = Instance::new(&mut store, &module, &[])
-        .map_err(|e| format!("failed to instantiate {}: {e}", wasm_path.display()))?;
+    run_wasm_module_verify(&engine, &module, fixture)
+}
+
+fn run_wasm_module_verify(
+    engine: &Engine,
+    module: &Module,
+    fixture: &CheckersFixture,
+) -> Result<ReplayReport, String> {
+    let mut store = Store::new(engine, ());
+    let instance = Instance::new(&mut store, module, &[])
+        .map_err(|e| format!("failed to instantiate wasm module: {e}"))?;
+
     let app_init = instance
         .get_typed_func::<(i32, i32), i32>(&mut store, "app_init")
         .map_err(|e| format!("missing/invalid export app_init: {e}"))?;
@@ -106,7 +115,51 @@ fn run_wasm_verify(fixture: &CheckersFixture) -> Result<ReplayReport, String> {
     if init_ok == 0 {
         return Err("app_init(1280, 720) returned 0".to_string());
     }
-    replay_fixture_data(fixture)
+
+    if let Ok(open_checkers) = instance.get_typed_func::<(), i32>(&mut store, "app_open_checkers") {
+        let opened = open_checkers
+            .call(&mut store, ())
+            .map_err(|e| format!("trap in app_open_checkers: {e}"))?;
+        if opened == 0 {
+            return Err("app_open_checkers() returned 0".to_string());
+        }
+    }
+
+    let app_click = instance
+        .get_typed_func::<(i32, i32), i32>(&mut store, "app_click")
+        .map_err(|e| format!("UNSUPPORTED: missing/invalid export app_click: {e}"))?;
+
+    let state_hash_fn = instance
+        .get_typed_func::<(), i64>(&mut store, "app_checkers_state_hash")
+        .or_else(|_| instance.get_typed_func::<(), i64>(&mut store, "app_state_digest"))
+        .map_err(|e| {
+            format!(
+                "UNSUPPORTED: missing/invalid export app_checkers_state_hash/app_state_digest: {e}"
+            )
+        })?;
+
+    let mut step_digests = Vec::with_capacity(fixture.moves.len());
+    for (idx, mv) in fixture.moves.iter().enumerate() {
+        app_click
+            .call(&mut store, (mv.from[0] as i32, mv.from[1] as i32))
+            .map_err(|e| format!("trap in app_click(from) at move {}: {e}", idx + 1))?;
+        app_click
+            .call(&mut store, (mv.to[0] as i32, mv.to[1] as i32))
+            .map_err(|e| format!("trap in app_click(to) at move {}: {e}", idx + 1))?;
+        let hash = state_hash_fn
+            .call(&mut store, ())
+            .map_err(|e| format!("trap in state hash at move {}: {e}", idx + 1))?
+            as u64;
+        step_digests.push(format!("{hash:016x}"));
+    }
+
+    let final_digest = step_digests.last().cloned().unwrap_or_default();
+    Ok(ReplayReport {
+        fixture_id: fixture.fixture_id.clone(),
+        steps_executed: fixture.moves.len(),
+        final_digest,
+        step_digests,
+    })
 }
 
 /// Verify a parsed fixture across the requested targets.
@@ -211,13 +264,83 @@ mod tests {
     use crate::replay::{parse_fixture_json, Move};
 
     #[test]
-    fn verifies_checkers_opening_across_targets() {
+    fn verifies_checkers_opening_native() {
+        let json = include_str!("../../../fixtures/checkers-opening.json");
+        let fixture = parse_fixture_json(json).expect("valid fixture");
+        let targets = vec!["native".to_string()];
+        let report = verify_fixture(&fixture, &targets).expect("verification passes");
+        assert_eq!(report.fixture_id, "checkers-opening-v1");
+        assert_eq!(report.steps_verified, 3);
+    }
+
+    #[test]
+    #[ignore = "requires prebuilt ldlt_brix_web.wasm"]
+    fn verifies_checkers_opening_against_built_wasm() {
         let json = include_str!("../../../fixtures/checkers-opening.json");
         let fixture = parse_fixture_json(json).expect("valid fixture");
         let targets = vec!["native".to_string(), "wasm".to_string()];
         let report = verify_fixture(&fixture, &targets).expect("verification passes");
         assert_eq!(report.fixture_id, "checkers-opening-v1");
         assert_eq!(report.steps_verified, 3);
+    }
+
+    #[test]
+    fn ablation_3_guests_via_wasmtime() {
+        let json = include_str!("../../../fixtures/checkers-opening.json");
+        let fixture = parse_fixture_json(json).expect("valid fixture");
+        let native_report = replay_fixture_data(&fixture).expect("native replay");
+        let d0 = u64::from_str_radix(&native_report.step_digests[0], 16).unwrap() as i64;
+        let d1 = u64::from_str_radix(&native_report.step_digests[1], 16).unwrap() as i64;
+        let d2 = u64::from_str_radix(&native_report.step_digests[2], 16).unwrap() as i64;
+
+        let engine = Engine::default();
+
+        // Guest A (Reference): valid app_init + Checkers moves -> PASS
+        let wat_a = format!(
+            r#"(module
+                (global $clicks (mut i32) (i32.const 0))
+                (func (export "app_init") (param i32 i32) (result i32) (i32.const 1))
+                (func (export "app_click") (param i32 i32) (result i32)
+                    (global.set $clicks (i32.add (global.get $clicks) (i32.const 1)))
+                    (i32.const 1))
+                (func (export "app_checkers_state_hash") (result i64)
+                    (if (result i64) (i32.eq (global.get $clicks) (i32.const 2))
+                        (then (i64.const {d0}))
+                        (else
+                            (if (result i64) (i32.eq (global.get $clicks) (i32.const 4))
+                                (then (i64.const {d1}))
+                                (else (i64.const {d2})))))))"#
+        );
+        let mod_a = Module::new(&engine, &wat_a).expect("valid WAT A");
+        let rep_a = run_wasm_module_verify(&engine, &mod_a, &fixture).expect("Guest A must pass");
+        assert_eq!(rep_a.step_digests, native_report.step_digests);
+
+        // Guest B (Defective): valid app_init + wrong hash after move 2 -> FAIL at move 2
+        let wat_b = format!(
+            r#"(module
+                (global $clicks (mut i32) (i32.const 0))
+                (func (export "app_init") (param i32 i32) (result i32) (i32.const 1))
+                (func (export "app_click") (param i32 i32) (result i32)
+                    (global.set $clicks (i32.add (global.get $clicks) (i32.const 1)))
+                    (i32.const 1))
+                (func (export "app_checkers_state_hash") (result i64)
+                    (if (result i64) (i32.eq (global.get $clicks) (i32.const 2))
+                        (then (i64.const {d0}))
+                        (else (i64.const 3735928559)))))"#
+        );
+        let mod_b = Module::new(&engine, &wat_b).expect("valid WAT B");
+        let rep_b = run_wasm_module_verify(&engine, &mod_b, &fixture).expect("Guest B executes");
+        assert_eq!(rep_b.step_digests[0], native_report.step_digests[0]);
+        assert_ne!(rep_b.step_digests[1], native_report.step_digests[1]);
+
+        // Guest C (Init-only): valid app_init + no Checkers capability -> UNSUPPORTED
+        let wat_c = r#"(module
+            (func (export "app_init") (param i32 i32) (result i32) (i32.const 1))
+        )"#;
+        let mod_c = Module::new(&engine, wat_c).expect("valid WAT C");
+        let err_c =
+            run_wasm_module_verify(&engine, &mod_c, &fixture).expect_err("Guest C must fail");
+        assert!(err_c.contains("UNSUPPORTED"));
     }
 
     #[test]

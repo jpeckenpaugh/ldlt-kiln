@@ -505,7 +505,7 @@ mod tests {
             &HttpRequest {
                 method: "POST".to_string(),
                 path: "/api/replay".to_string(),
-                body: r#"{"scenario":"checkers-opening.json"}"#.to_string(),
+                body: r#"{"scenario":"checkers-opening.json","targets":["native"]}"#.to_string(),
             },
             &dir,
             &missing,
@@ -529,6 +529,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires prebuilt ldlt_brix_web.wasm"]
     fn routes_post_verify_and_404() {
         let dir = fixtures_dir();
         let missing = PathBuf::from("/nonexistent/web");
@@ -537,7 +538,7 @@ mod tests {
             &HttpRequest {
                 method: "POST".to_string(),
                 path: "/api/verify".to_string(),
-                body: r#"{"scenario":"checkers-opening.json"}"#.to_string(),
+                body: r#"{"scenario":"checkers-opening.json","targets":["native"]}"#.to_string(),
             },
             &dir,
             &missing,

@@ -12,14 +12,22 @@ pub struct BuildReport {
     pub target: String,
     pub runtime: String,
     pub status: &'static str,
+    pub artifact_path: String,
+    pub sha256: String,
 }
 
 impl BuildReport {
     /// Render the build report as a JSON string.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"command\":\"build\",\"appliance\":\"{}\",\"version\":\"{}\",\"target\":\"{}\",\"runtime\":\"{}\",\"status\":\"{}\"}}",
-            self.appliance, self.version, self.target, self.runtime, self.status
+            "{{\"command\":\"build\",\"appliance\":\"{}\",\"version\":\"{}\",\"target\":\"{}\",\"runtime\":\"{}\",\"status\":\"{}\",\"artifact_path\":\"{}\",\"sha256\":\"{}\"}}",
+            self.appliance,
+            self.version,
+            self.target,
+            self.runtime,
+            self.status,
+            self.artifact_path,
+            self.sha256
         )
     }
 }
@@ -51,7 +59,8 @@ pub fn execute_build_in_dir(
     }
 
     let mut cmd = Command::new("cargo");
-    cmd.arg("build").current_dir(workspace);
+    cmd.args(["build", "--release", "--locked", "-p", "ldlt-brix-web"])
+        .current_dir(workspace);
     if target == "wasm32-unknown-unknown" {
         cmd.args(["--target", "wasm32-unknown-unknown"]);
     }
@@ -68,12 +77,27 @@ pub fn execute_build_in_dir(
         ));
     }
 
+    let artifact = if target == "wasm32-unknown-unknown" {
+        workspace.join("target/wasm32-unknown-unknown/release/ldlt_brix_web.wasm")
+    } else {
+        workspace.join("target/release/libldlt_brix_web.rlib")
+    };
+    let bytes = std::fs::read(&artifact).map_err(|e| {
+        format!(
+            "build succeeded but failed to read artifact `{}`: {e}",
+            artifact.display()
+        )
+    })?;
+    let sha256 = crate::package::sha256_hex(&bytes);
+
     Ok(BuildReport {
         appliance: recipe.appliance_name.clone(),
         version: recipe.appliance_version.clone(),
         target: target.to_string(),
         runtime: recipe.appliance_runtime.clone(),
         status: "ok",
+        artifact_path: artifact.display().to_string(),
+        sha256,
     })
 }
 
